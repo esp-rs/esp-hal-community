@@ -36,7 +36,11 @@
 
 use core::cfg_select;
 use esp_backtrace as _;
-use esp_hal::{delay::Delay, rmt::Rmt, time::Rate};
+use esp_hal::{
+    delay::Delay,
+    rmt::{Rmt, RmtConfig, TxConfig},
+    time::Rate,
+};
 use esp_hal_smartled::{RmtSmartLeds, buffer_size, color_order};
 use smart_leds::{
     RGB8, SmartLedsWrite, brightness, gamma,
@@ -82,17 +86,22 @@ fn main() -> ! {
     }
 
     type LedColor = RGB8;
-    let mut led = {
-        let rmt = Rmt::new(peripherals.RMT, freq).expect("Failed to initialize RMT0");
-        // Configure color order and timing implementation as needed.
-        RmtSmartLeds::<{ buffer_size::<LedColor>(1) }, _, LedColor, color_order::Grb>::new_with_memsize(
+    let rmt = Rmt::new(peripherals.RMT, RmtConfig::default()).expect("Failed to initialize RMT0");
+    // Configure color order and timing implementation as needed.
+    let channel = rmt
+        .tx_channel(
+            // A tuple of adjacent channels gives the driver more RMT RAM blocks.
+            (peripherals.RMT_CH0, peripherals.RMT_CH1),
+            TxConfig::default().with_tick_rate(freq),
+        )
+        .expect("Failed to create an RMT channel");
+    let mut led =
+        RmtSmartLeds::<{ buffer_size::<LedColor>(1) }, _, LedColor, color_order::Grb>::new(
             esp_hal_smartled::WS2812_TIMING,
-            rmt.channel0,
+            channel,
             led_pin,
-            2,
-            freq
-        ).unwrap()
-    };
+        )
+        .unwrap();
     let delay = Delay::new();
 
     let mut color = Hsv {

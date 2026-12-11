@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## Unreleased
+
+### Changed
+
+- Updated `esp-hal` to `v1.3.0` and updated related dependencies;
+- MSRV is now `1.100.0`, as required by `esp-hal` v1.3;
+- Updated for the new `esp-hal::rmt` API: `RmtSmartLeds::new` now takes an
+  already configured `TxChannel` and a pin, and reads the tick rate from the
+  channel, so the `rmt_freq` argument has been removed;
+- `AdapterError::TransmissionError` now carries `esp_hal::rmt::TxError`
+  instead of `esp_hal::rmt::Error`.
+
+### Removed
+
+- `RmtSmartLeds::new_with_memsize`; pass a tuple of adjacent channel singletons
+  (for example `(peripherals.RMT_CH0, peripherals.RMT_CH1)`) to
+  `Rmt::tx_channel`/`Rmt::async_tx_channel` to use more RMT RAM blocks.
+
 ## 0.18.0
 
 ### Changed
