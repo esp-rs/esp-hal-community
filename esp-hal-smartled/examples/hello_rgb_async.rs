@@ -18,8 +18,11 @@ use embassy_executor::Spawner;
 use embassy_futures::join::join;
 use embassy_time::Timer;
 use esp_backtrace as _;
-use esp_hal::timer::timg::TimerGroup;
-use esp_hal::{rmt::Rmt, time::Rate};
+use esp_hal::{
+    rmt::{Rmt, RmtConfig, TxConfig},
+    time::Rate,
+    timer::timg::TimerGroup,
+};
 use esp_hal_smartled::{RmtSmartLeds, buffer_size, color_order};
 use smart_leds::RGB8;
 use smart_leds::{
@@ -33,7 +36,7 @@ esp_bootloader_esp_idf::esp_app_desc!();
 async fn main(spawner: Spawner) -> ! {
     let peripherals = esp_hal::init(esp_hal::Config::default());
     let timg0 = TimerGroup::new(peripherals.TIMG0);
-    esp_rtos::start(timg0.timer0, peripherals.FROM_CPU_INTR0);
+    esp_rtos::start(timg0.timer0);
 
     // Each devkit uses a unique GPIO for the RGB LED.
     cfg_select! {
@@ -70,19 +73,22 @@ async fn main(spawner: Spawner) -> ! {
     // Increase LED count as needed.
     const LEDS: usize = 1;
 
-    let mut led = {
-        let rmt = Rmt::new(peripherals.RMT, freq)
-            .expect("Failed to initialize RMT0")
-            .into_async();
-        // Configure color order and timing implementation as needed.
-        RmtSmartLeds::<{ buffer_size::<RGB8>(LEDS) }, _, RGB8, color_order::Grb>::new(
-            esp_hal_smartled::WS2812_TIMING,
-            rmt.channel0,
-            led_pin,
-            freq,
+    let rmt = Rmt::new(peripherals.RMT, RmtConfig::default())
+        .expect("Failed to initialize RMT0")
+        .into_async();
+    // Configure color order and timing implementation as needed.
+    let channel = rmt
+        .async_tx_channel(
+            peripherals.RMT_CH0,
+            TxConfig::default().with_tick_rate(freq),
         )
-        .unwrap()
-    };
+        .expect("Failed to create an RMT channel");
+    let mut led = RmtSmartLeds::<{ buffer_size::<RGB8>(LEDS) }, _, RGB8, color_order::Grb>::new(
+        esp_hal_smartled::WS2812_TIMING,
+        channel,
+        led_pin,
+    )
+    .unwrap();
 
     let mut color = Hsv {
         hue: 0,

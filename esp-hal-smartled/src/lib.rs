@@ -8,11 +8,20 @@
 //! ## Example
 //!
 //! ```rust,ignore
-//! let rmt = Rmt::new(peripherals.RMT, Rate::from_mhz(80)).unwrap();
+//! let rmt = Rmt::new(peripherals.RMT, RmtConfig::default()).unwrap();
+//! let channel = rmt
+//!     .tx_channel(
+//!         peripherals.RMT_CH0,
+//!         TxConfig::default().with_tick_rate(Rate::from_mhz(80)),
+//!     )
+//!     .unwrap();
 //!
-//! let mut led = RmtSmartLeds::<{ buffer_size::<RGB8>(1) }, _, RGB8, color_order::Rgb, Ws2812Timing>::new(
-//!     rmt.channel0, peripherals.GPIO2
-//! );
+//! let mut led = RmtSmartLeds::<{ buffer_size::<RGB8>(1) }, _, RGB8, color_order::Rgb>::new(
+//!     WS2812_TIMING,
+//!     channel,
+//!     peripherals.GPIO2,
+//! )
+//! .unwrap();
 //!
 //! led.write(brightness([RED], 10)).unwrap();
 //! ```
@@ -22,8 +31,11 @@
 //! The [`RmtSmartLeds`] struct implements [`SmartLedsWrite`] or [`SmartLedsWriteAsync`]
 //! and can be used to send color data to connected LEDs.
 //! To initialize a [`RmtSmartLeds`], use [`RmtSmartLeds::new`],
-//! which takes an RMT channel and a [`PeripheralOutput`].
-//! If you want to reuse the channel afterwards, you can use [`esp_hal::rmt::ChannelCreator::reborrow`] to create a shorter-lived derived channel.
+//! which takes a configured [`TxChannel`] and a [`PeripheralOutput`].
+//! The channel is configured by the caller, including its tick rate and idle level.
+//! Pass a tuple of adjacent channel singletons (for example `(RMT_CH0, RMT_CH1)`)
+//! to `Rmt::tx_channel` if the driver needs more RMT RAM blocks.
+//! The driver takes ownership of the channel; dropping it releases the channel again.
 //! [`RmtSmartLeds`] is configured at compile-time to support a variety of LED configurations. See the documentation for [`RmtSmartLeds`] for more info.
 //!
 //! ## Feature Flags
@@ -38,10 +50,7 @@ pub use color_order::ColorOrder;
 use esp_hal::{
     Async, Blocking, DriverMode,
     gpio::{Level, interconnect::PeripheralOutput},
-    rmt::{
-        Channel, ConfigError as RmtConfigError, Error as RmtError, PulseCode, Tx, TxChannelConfig,
-        TxChannelCreator,
-    },
+    rmt::{ConfigError as RmtConfigError, PulseCode, TxChannel, TxError},
     time::Rate,
 };
 use num_traits::Unsigned;
@@ -64,10 +73,10 @@ pub struct Timing {
     /// High time for one pulse, in nanoseconds.
     pub time_1_high: u16,
     /// Time for the reset that is required in between transmissions, in microseconds.
-    /// Depending on the rmt's frequency, it can have a maximum of ~800us at 80mhz,
+    /// Depending on the channel's tick rate, it can have a maximum of ~800us at 80mhz,
     /// ~2000us at 32mhz, etc.
     ///
-    /// The calculation is: max_reset_pulse_us = 0xfffe / rmt_freq_mhz.
+    /// The calculation is: max_reset_pulse_us = 0xfffe / tick_rate_mhz.
     /// 0xfffe(= 0x7fff * 2) is the max amount of ticks in a single [`PulseCode`].
     pub reset_us: u16,
 }
@@ -142,14 +151,14 @@ pub enum AdapterError {
     /// This almost always points to an issue with the `BUFFER_SIZE` parameter of [`RmtSmartLeds`].
     /// You should create this parameter using [`buffer_size`], passing in the desired number of LEDs that will be controlled.
     BufferSizeExceeded,
-    /// Raised if something goes wrong in the transmission. This contains the inner HAL error ([`RmtError`]).
-    TransmissionError(RmtError),
+    /// Raised if something goes wrong in the transmission. This contains the inner HAL error ([`TxError`]).
+    TransmissionError(TxError),
     /// Can be returned by flush after a failed write for example
     BufferNotReady,
 }
 
-impl From<RmtError> for AdapterError {
-    fn from(value: RmtError) -> Self {
+impl From<TxError> for AdapterError {
+    fn from(value: TxError) -> Self {
         Self::TransmissionError(value)
     }
 }
@@ -348,45 +357,49 @@ where
     C: Color,
     Order: ColorOrder<C>,
 {
-    channel: Option<Channel<'d, Mode, Tx>>,
+    channel: TxChannel<'d, Mode>,
     rmt_buffer: [PulseCode; BUFFER_SIZE],
     buffer_valid: bool,
     zero_pulse: PulseCode,
     one_pulse: PulseCode,
     reset_pulse: PulseCode,
-    rmt_freq: Rate,
+    tick_rate: Rate,
     _order: PhantomData<Order>,
     _color: PhantomData<C>,
 }
 
-/// Returns the pulse code for a zero bit, given the RMT source clock’s speed in MHz.
-fn zero_pulse(t: &Timing, src_clock_mhz: u32) -> Option<PulseCode> {
-    PulseCode::try_new(
-        Level::High,
-        (t.time_0_high as u32 * src_clock_mhz) / 1000,
-        Level::Low,
-        (t.time_0_low as u32 * src_clock_mhz) / 1000,
-    )
-}
-/// Returns the pulse code for a one bit, given the RMT source clock’s speed in MHz.
-fn one_pulse(t: &Timing, src_clock_mhz: u32) -> Option<PulseCode> {
-    PulseCode::try_new(
-        Level::High,
-        (t.time_1_high as u32 * src_clock_mhz) / 1000,
-        Level::Low,
-        (t.time_1_low as u32 * src_clock_mhz) / 1000,
-    )
+/// Converts a duration in nanoseconds to RMT ticks at the given tick rate.
+///
+/// Rounds to the nearest tick, matching the rounding used by `esp-hal`.
+fn ns_to_ticks(ns: u32, tick_rate: Rate) -> u32 {
+    ((ns as u64 * tick_rate.as_hz() as u64 + 500_000_000) / 1_000_000_000) as u32
 }
 
-/// Returns the reset pulse code, given the RMT source clock’s speed in MHz.
-fn reset_pulse(t: &Timing, src_clock_mhz: u32) -> Option<PulseCode> {
-    let reset_half = (t.reset_us / 2) as u32;
+/// Returns the pulse code for a zero bit, given the RMT channel’s tick rate.
+fn zero_pulse(t: &Timing, tick_rate: Rate) -> Option<PulseCode> {
     PulseCode::try_new(
+        Level::High,
+        ns_to_ticks(t.time_0_high as u32, tick_rate),
         Level::Low,
-        reset_half * src_clock_mhz,
-        Level::Low,
-        reset_half * src_clock_mhz,
+        ns_to_ticks(t.time_0_low as u32, tick_rate),
     )
+    .ok()
+}
+/// Returns the pulse code for a one bit, given the RMT channel’s tick rate.
+fn one_pulse(t: &Timing, tick_rate: Rate) -> Option<PulseCode> {
+    PulseCode::try_new(
+        Level::High,
+        ns_to_ticks(t.time_1_high as u32, tick_rate),
+        Level::Low,
+        ns_to_ticks(t.time_1_low as u32, tick_rate),
+    )
+    .ok()
+}
+
+/// Returns the reset pulse code, given the RMT channel’s tick rate.
+fn reset_pulse(t: &Timing, tick_rate: Rate) -> Option<PulseCode> {
+    let reset_half = ns_to_ticks(t.reset_us as u32 * 1_000, tick_rate) / 2;
+    PulseCode::try_new(Level::Low, reset_half, Level::Low, reset_half).ok()
 }
 
 /// Error returned when creating the driver
@@ -412,63 +425,36 @@ where
     /// Note that calling this function usually requires you to specify the desired buffer size, [`ColorOrder`] and [`Timing`].
     /// See the struct documentation for details.
     ///
-    /// If you want to reuse the channel afterwards, you can use [`esp_hal::rmt::ChannelCreator::reborrow`] to create a shorter-lived derived channel.
+    /// The channel is configured by the caller. Use [`esp_hal::rmt::Rmt::tx_channel`] or
+    /// [`esp_hal::rmt::Rmt::async_tx_channel`] together with
+    /// [`esp_hal::rmt::TxConfig::with_tick_rate`] to create it. Pass a tuple of adjacent channel
+    /// singletons to those functions if this driver needs more RMT RAM blocks.
+    ///
+    /// The channel's idle level should be [`Level::Low`], which is the default of
+    /// [`esp_hal::rmt::TxConfig`].
     ///
     /// # Errors
     ///
-    /// If any configuration issue with the RMT [`Channel`] occurs, the error will be returned.
-    pub fn new<Ch, P>(timing: Timing, channel: Ch, pin: P, rmt_freq: Rate) -> Result<Self, Error>
+    /// Returns [`Error::Timing`] if the provided [`Timing`] cannot be represented at the
+    /// channel's tick rate.
+    pub fn new<P>(timing: Timing, channel: TxChannel<'d, Mode>, pin: P) -> Result<Self, Error>
     where
-        Ch: TxChannelCreator<'d, Mode>,
         P: PeripheralOutput<'d>,
     {
-        Self::new_with_memsize(timing, channel, pin, 1, rmt_freq)
-    }
-    /// Creates a new [`RmtSmartLeds`] that drives the provided output using the given RMT channel.
-    ///
-    /// Note that calling this function usually requires you to specify the desired buffer size and [`ColorOrder`].
-    /// See the struct documentation for details.
-    ///
-    /// If you want to reuse the channel afterwards, you can use [`esp_hal::rmt::ChannelCreator::reborrow`] to create a shorter-lived derived channel.
-    ///
-    /// The `memsize` parameter determines how many RMT blocks this adapter will use.
-    /// If you use any value other than 1, other RMT channels will not be available, as their memory blocks will be used up by this driver.
-    /// However, this can allow you to control many more LEDs without issues.
-    ///
-    /// # Errors
-    ///
-    /// If any configuration issue with the RMT [`Channel`] occurs, the error will be returned.
-    pub fn new_with_memsize<Ch, P>(
-        timing: Timing,
-        channel: Ch,
-        pin: P,
-        memsize: u8,
-        rmt_freq: Rate,
-    ) -> Result<Self, Error>
-    where
-        Ch: TxChannelCreator<'d, Mode>,
-        P: PeripheralOutput<'d>,
-    {
-        let config = TxChannelConfig::default()
-            .with_clk_divider(1)
-            .with_idle_output_level(Level::Low)
-            .with_memsize(memsize)
-            .with_carrier_modulation(false)
-            .with_idle_output(true);
-
-        let channel = channel.configure_tx(&config)?.with_pin(pin);
+        let channel = channel.with_pin(pin);
+        let tick_rate = channel.tick_rate();
 
         let (zero_pulse, one_pulse, reset_pulse) =
-            Self::get_timings_for(&timing, rmt_freq).ok_or(Error::Timing)?;
+            Self::get_timings_for(&timing, tick_rate).ok_or(Error::Timing)?;
 
         Ok(Self {
-            channel: Some(channel),
+            channel,
             rmt_buffer: [PulseCode::end_marker(); BUFFER_SIZE],
             buffer_valid: false,
             zero_pulse,
             one_pulse,
             reset_pulse,
-            rmt_freq,
+            tick_rate,
             _order: PhantomData,
             _color: PhantomData,
         })
@@ -477,22 +463,19 @@ where
     /// Returns (zero_pulse, one_pulse, reset_pulse)
     pub fn get_timings_for(
         t: &Timing,
-        rmt_freq: Rate,
+        tick_rate: Rate,
     ) -> Option<(PulseCode, PulseCode, PulseCode)> {
-        // convert to the MHz value to simplify nanosecond calculations
-        let src_clock = rmt_freq.as_mhz();
-
         Some((
-            zero_pulse(t, src_clock)?,
-            one_pulse(t, src_clock)?,
-            reset_pulse(t, src_clock)?,
+            zero_pulse(t, tick_rate)?,
+            one_pulse(t, tick_rate)?,
+            reset_pulse(t, tick_rate)?,
         ))
     }
 
     /// Modifies the timing for the LED driver.
     pub fn set_timing(&mut self, t: Timing) -> Result<(), Error> {
         let (zero_pulse, one_pulse, reset_pulse) =
-            Self::get_timings_for(&t, self.rmt_freq).ok_or(Error::Timing)?;
+            Self::get_timings_for(&t, self.tick_rate).ok_or(Error::Timing)?;
         self.zero_pulse = zero_pulse;
         self.one_pulse = one_pulse;
         self.reset_pulse = reset_pulse;
@@ -565,26 +548,8 @@ where
         if !self.buffer_valid {
             return Err(AdapterError::BufferNotReady);
         }
-        // Perform the actual RMT operation. We use the u32 values here right away.
-        let channel = self.channel.take().unwrap();
-        // TODO: If the transmit fails, we’re in an unsafe state and future calls to write() will panic.
-        // This is currently unavoidable since transmit consumes the channel on error.
-        // This is a known design flaw in the current RMT API and will be fixed soon.
-        // We should adjust our usage accordingly as soon as possible.
-        match channel
-            .transmit(&self.rmt_buffer)
-            .map_err(|(e, _)| e)?
-            .wait()
-        {
-            Ok(chan) => {
-                self.channel = Some(chan);
-                Ok(())
-            }
-            Err((e, chan)) => {
-                self.channel = Some(chan);
-                Err(AdapterError::TransmissionError(e))
-            }
-        }
+        self.channel.transmit(&self.rmt_buffer)?;
+        Ok(())
     }
 }
 
@@ -633,12 +598,7 @@ where
 
         async move {
             res?;
-            // Perform the actual RMT operation. We use the u32 values here right away.
-            self.channel
-                .as_mut()
-                .unwrap()
-                .transmit(&self.rmt_buffer)
-                .await?;
+            self.channel.transmit_async(&self.rmt_buffer).await?;
             Ok(())
         }
     }

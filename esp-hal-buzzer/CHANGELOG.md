@@ -9,7 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Update `esp-hal` to v1.2.0;
+- Update `esp-hal` to v1.3.0 and related dependencies;
+- MSRV is now `1.100.0`, as required by `esp-hal` v1.3;
 
 ## 0.3.0
 

@@ -29,7 +29,11 @@
 
 use core::cfg_select;
 use esp_backtrace as _;
-use esp_hal::{delay::Delay, rmt::Rmt, time::Rate};
+use esp_hal::{
+    delay::Delay,
+    rmt::{Rmt, RmtConfig, TxConfig},
+    time::Rate,
+};
 use esp_hal_smartled::{RmtSmartLeds, buffer_size, color_order};
 use smart_leds::{
     RGB8, SmartLedsWrite, brightness, gamma,
@@ -76,18 +80,22 @@ fn main() -> ! {
 
     const COUNT: usize = 60;
     type LedColor = RGB8;
-    let mut led = {
-        let rmt = Rmt::new(peripherals.RMT, freq).expect("Failed to initialize RMT0");
-        // Configure color order and timing implementation as needed.
-        RmtSmartLeds::<{ buffer_size::<LedColor>(COUNT) }, _, LedColor, color_order::Grb>::new_with_memsize(
-            esp_hal_smartled::WS2812_TIMING.with_reset_us(305), // custom reset time
-            rmt.channel0,
-            led_pin,
-            2,
-            freq,
+    let rmt = Rmt::new(peripherals.RMT, RmtConfig::default()).expect("Failed to initialize RMT0");
+    // Configure color order and timing implementation as needed.
+    let channel = rmt
+        .tx_channel(
+            // Use the RAM blocks of both channels for the large LED buffer.
+            (peripherals.RMT_CH0, peripherals.RMT_CH1),
+            TxConfig::default().with_tick_rate(freq),
         )
-        .unwrap()
-    };
+        .expect("Failed to create an RMT channel");
+    let mut led =
+        RmtSmartLeds::<{ buffer_size::<LedColor>(COUNT) }, _, LedColor, color_order::Grb>::new(
+            esp_hal_smartled::WS2812_TIMING.with_reset_us(305), // custom reset time
+            channel,
+            led_pin,
+        )
+        .unwrap();
     let delay = Delay::new();
 
     let mut color = Hsv {
